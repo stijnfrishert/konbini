@@ -1,17 +1,17 @@
 //! # Konbini
 //!
-//! Konbini provides a [`Store`] for managing state in Rust applications. It encapsulates mutation,
-//! and allows for subscriptions to be registered, so that interested parties can be notified
+//! Konbini provides a [`Store`] for managing state in Rust applications. It encapsulates writing
+//! state, and allows for subscriptions to be registered, so that interested parties can be notified
 //! when changes occur. This is useful to update e.g. your user interface or send out notifications
 //! over the network for a REST API.
 //!
-//! You can think of this store like Redux. It manages state, and allows for mutations to be
+//! You can think of this store like Redux. It manages state, and allows for writes to be
 //! dispatched using the [`Store::write()`] method. Subscriptions can be registered to listen for changes.
 //! If you only need immutable access, you can use [`Store::read()`] to get a reference to the state.
 //!
 //! The comparison doesn't hold entirely. We don't force the usage of immutable data structures,
 //! nor is there an explicit reducer function. We make use of Rust's imperative programming model,
-//! and update the state directly in the mutation. Users can still choose to use immutable
+//! and update the state directly in the write. Users can still choose to use immutable
 //! data types (such as with the [`im` crate](https://lib.rs/crates/im)), and write the new value to
 //! the state reference (allowing for old versions of the data to live on immutably).
 //!
@@ -24,28 +24,28 @@
 //! from it; doing so panics. To write it in response, queue the write and apply it once the
 //! notification has finished.
 //!
-//! Likewise, a mutation may not read or write the store it is applied to, and writing a store while
+//! Likewise, a write may not read or write the store it is applied to, and writing a store while
 //! holding a [`Store::read()`] of it panics.
 
 use std::{any::type_name, cell::RefCell, collections::BTreeMap, ops::Deref, rc::Rc};
 
-/// A store for some arbitrary state and mutations that can be applied to it
-pub struct Store<T, Mutation>
+/// A store for some arbitrary state and the writes that can be applied to it
+pub struct Store<T, W>
 where
-    Mutation: StoreMutation<T>,
+    W: Write<T>,
 {
     /// The state that is being managed
     state: RefCell<T>,
 
     /// The subscriptions to the store
     ///
-    /// These are the parties interested in hearing about mutation outputs
-    subscriptions: Rc<RefCell<SubscriptionMap<T, Mutation::Output>>>,
+    /// These are the parties interested in hearing about write outputs
+    subscriptions: Rc<RefCell<SubscriptionMap<T, W::Output>>>,
 }
 
-impl<T, Mutation> Store<T, Mutation>
+impl<T, W> Store<T, W>
 where
-    Mutation: StoreMutation<T>,
+    W: Write<T>,
 {
     /// Create a new store
     pub fn new(initial_state: T) -> Self {
@@ -57,38 +57,34 @@ where
 
     /// Access the state immutably
     ///
-    /// Panics if called from inside one of the store's own mutations.
-    pub fn read(&self) -> impl Deref<Target = T> + use<'_, T, Mutation> {
+    /// Panics if called from inside one of the store's own writes.
+    pub fn read(&self) -> impl Deref<Target = T> + use<'_, T, W> {
         self.state.try_borrow().unwrap_or_else(|_| {
             panic!(
-                "Cannot read the `{}` store from inside one of its own mutations",
+                "Cannot read the `{}` store from inside one of its own writes",
                 type_name::<T>()
             )
         })
     }
 
-    /// Mutate the state, then notify subscribers before returning
+    /// Apply a write to the state, then notify subscribers before returning
     ///
-    /// A mutation that returns an error notifies no one. If the mutation panics, its partial changes
+    /// A write that returns an error notifies no one. If the write panics, its partial changes
     /// remain; if a subscriber panics, the change remains and later subscribers are not notified.
     ///
-    /// Panics if the store is in use: from inside one of its own notifications or mutations, or
+    /// Panics if the store is in use: from inside one of its own notifications or writes, or
     /// while a [`Store::read()`] of it is held.
-    pub fn write(
-        &self,
-        mutation: Mutation,
-        args: &Mutation::Args,
-    ) -> Result<Mutation::Output, Mutation::Error> {
-        // First, mutate the state
+    pub fn write(&self, write: W, args: &W::Args) -> Result<W::Output, W::Error> {
+        // First, apply the write to the state
         let output = {
             let mut state = self.state.try_borrow_mut().unwrap_or_else(|_| {
                 panic!(
-                    "Cannot write the `{}` store while it is in use: from inside one of its own notifications or mutations, or while a `read()` of it is held",
+                    "Cannot write the `{}` store while it is in use: from inside one of its own notifications or writes, or while a `read()` of it is held",
                     type_name::<T>()
                 )
             });
 
-            mutation.apply(&mut state, args)?
+            write.apply(&mut state, args)?
         };
 
         // Then, send out the outputs
@@ -114,8 +110,8 @@ where
     /// instead.
     pub fn subscribe(
         &self,
-        listener: impl Fn(&T, &Mutation::Output) + 'static,
-    ) -> StoreSubscription<T, Mutation::Output> {
+        listener: impl Fn(&T, &W::Output) + 'static,
+    ) -> StoreSubscription<T, W::Output> {
         let key = self
             .subscriptions
             .try_borrow_mut()
@@ -134,9 +130,9 @@ where
     }
 }
 
-impl<T, Mutation> Default for Store<T, Mutation>
+impl<T, W> Default for Store<T, W>
 where
-    Mutation: StoreMutation<T>,
+    W: Write<T>,
     T: Default,
 {
     fn default() -> Self {
@@ -173,21 +169,21 @@ impl<T, Output> SubscriptionMap<T, Output> {
     }
 }
 
-/// Interface for store mutations
+/// A write that can be applied to the state of a [`Store`]
 ///
-/// This trait is used to model mutations for a [`Store`]. The generic type
-/// `T` is the state being mutated on.
-pub trait StoreMutation<T> {
-    /// Extra arguments that can be passed along when applying the mutation
+/// The generic type `T` is the state the write changes. Outside this crate, `konbini::Write`
+/// keeps it apart from `std::io::Write`.
+pub trait Write<T> {
+    /// Extra arguments that can be passed along when applying the write
     type Args;
 
-    /// The type of output that can result from an applying the mutation
+    /// The type of output that can result from applying the write
     type Output;
 
-    /// The type of error that can happen when applying the mutation
+    /// The type of error that can happen when applying the write
     type Error;
 
-    /// Mutate the state
+    /// Apply the write to the state
     fn apply(self, state: &mut T, args: &Self::Args) -> Result<Self::Output, Self::Error>;
 }
 
@@ -226,7 +222,7 @@ mod tests {
 
     struct Add(u32);
 
-    impl StoreMutation<u32> for Add {
+    impl Write<u32> for Add {
         type Args = ();
         type Output = u32;
         type Error = ();
@@ -253,7 +249,7 @@ mod tests {
     /// passed as the args
     struct Effect(fn(&Reentrant));
 
-    impl StoreMutation<u32> for Effect {
+    impl Write<u32> for Effect {
         type Args = Reentrant;
         type Output = u32;
         type Error = ();
@@ -266,8 +262,8 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "Cannot read the `u32` store from inside one of its own mutations")]
-    fn read_from_own_mutation_panics() {
+    #[should_panic(expected = "Cannot read the `u32` store from inside one of its own writes")]
+    fn read_from_own_write_panics() {
         let store = Reentrant::new(0);
         let _ = store.write(
             Effect(|store| {
@@ -279,7 +275,7 @@ mod tests {
 
     #[test]
     #[should_panic(expected = "Cannot write the `u32` store while it is in use")]
-    fn write_from_own_mutation_panics() {
+    fn write_from_own_write_panics() {
         let store = Reentrant::new(0);
         let _ = store.write(
             Effect(|store| {
@@ -290,10 +286,10 @@ mod tests {
     }
 
     #[test]
-    fn panicking_mutation_keeps_its_partial_change_and_store_stays_usable() {
+    fn panicking_write_keeps_its_partial_change_and_store_stays_usable() {
         let store = Reentrant::new(0);
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _ = store.write(Effect(|_| panic!("mutation failed")), &store);
+            let _ = store.write(Effect(|_| panic!("write failed")), &store);
         }));
         assert!(result.is_err());
         assert_eq!(*store.read(), 1);
@@ -302,7 +298,7 @@ mod tests {
     }
 
     #[test]
-    fn failed_mutation_notifies_no_one() {
+    fn failed_write_notifies_no_one() {
         let store = Counter::new(u32::MAX);
         let calls = Rc::new(std::cell::Cell::new(0));
         let _subscription = store.subscribe({
