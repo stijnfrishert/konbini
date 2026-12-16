@@ -8,6 +8,8 @@
 //! You can think of this store like Redux. It manages state, and allows for writes to be
 //! dispatched using the [`Store::write()`] method. Subscriptions can be registered to listen for changes.
 //! If you only need immutable access, you can use [`Store::read()`] to get a reference to the state.
+//! To let other code read a store and subscribe to it without being able to write it, hand it a
+//! [`Reader`] from [`Store::reader()`].
 //!
 //! The comparison doesn't hold entirely. We don't force the usage of immutable data structures,
 //! nor is there an explicit reducer function. We make use of Rust's imperative programming model,
@@ -128,6 +130,11 @@ where
             key,
         }
     }
+
+    /// A handle that can read this store and subscribe to it, but not write it
+    pub fn reader(&self) -> Reader<'_, T, W> {
+        Reader { store: self }
+    }
 }
 
 impl<T, W> Default for Store<T, W>
@@ -139,6 +146,103 @@ where
         Self::new(T::default())
     }
 }
+
+/// A handle that can read a store and subscribe to it, but not write it
+///
+/// Give it to code that watches a store whose writes go through someone else. Only
+/// [`Store::reader()`] makes one, so holding a reader means someone with the store handed it out.
+/// It borrows the store and is `Copy`.
+///
+/// ```
+/// # use konbini::{Store, Write};
+/// # struct Add(u32);
+/// # impl Write<u32> for Add {
+/// #     type Args = ();
+/// #     type Output = u32;
+/// #     type Error = ();
+/// #     fn apply(self, state: &mut u32, _: &()) -> Result<u32, ()> {
+/// #         *state += self.0;
+/// #         Ok(*state)
+/// #     }
+/// # }
+/// use std::{cell::Cell, rc::Rc};
+///
+/// let store = Store::<u32, Add>::new(0);
+///
+/// // Hand the watcher a reader: it can read and subscribe, but writes stay with the store's owner.
+/// let reader = store.reader();
+/// let heard = Rc::new(Cell::new(0));
+/// let _subscription = reader.subscribe({
+///     let heard = heard.clone();
+///     move |_, &output| heard.set(output)
+/// });
+///
+/// store.write(Add(2), &()).unwrap();
+///
+/// assert_eq!(*reader.read(), 2);
+/// assert_eq!(heard.get(), 2);
+/// ```
+pub struct Reader<'a, T, W>
+where
+    W: Write<T>,
+{
+    store: &'a Store<T, W>,
+}
+
+impl<'a, T, W> Reader<'a, T, W>
+where
+    W: Write<T>,
+{
+    /// Access the state immutably
+    ///
+    /// The guard borrows the store, not the reader, so it may outlive the reader. Panics like
+    /// [`Store::read()`].
+    pub fn read(&self) -> impl Deref<Target = T> + use<'a, T, W> {
+        self.store.read()
+    }
+
+    /// Register a new subscriber to the store
+    ///
+    /// Behaves and panics like [`Store::subscribe()`].
+    pub fn subscribe(
+        &self,
+        listener: impl Fn(&T, &W::Output) + 'static,
+    ) -> StoreSubscription<T, W::Output> {
+        self.store.subscribe(listener)
+    }
+}
+
+impl<T, W> Clone for Reader<'_, T, W>
+where
+    W: Write<T>,
+{
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T, W> Copy for Reader<'_, T, W> where W: Write<T> {}
+
+/// A [`Reader`] can't write its store
+///
+/// ```compile_fail
+/// # use konbini::{Store, Write};
+/// # struct Add(u32);
+/// # impl Write<u32> for Add {
+/// #     type Args = ();
+/// #     type Output = u32;
+/// #     type Error = ();
+/// #     fn apply(self, state: &mut u32, _: &()) -> Result<u32, ()> {
+/// #         *state += self.0;
+/// #         Ok(*state)
+/// #     }
+/// # }
+/// let store = Store::<u32, Add>::new(0);
+/// let reader = store.reader();
+/// let _ = reader.write(Add(1), &());
+/// ```
+#[cfg(doctest)]
+struct ReaderCannotWrite;
 
 type SubscriptionCallback<T, Output> = Box<dyn Fn(&T, &Output)>;
 
@@ -444,5 +548,79 @@ mod tests {
 
         assert_eq!(store.write(Add(1), &()), Ok(2));
         assert_eq!(later_calls.get(), 1);
+    }
+
+    #[test]
+    fn reader_reads_the_written_state() {
+        let store = Counter::new(0);
+        let reader = store.reader();
+
+        store.write(Add(2), &()).unwrap();
+
+        assert_eq!(*reader.read(), 2);
+    }
+
+    #[test]
+    fn reader_subscriber_is_notified_with_the_write_output() {
+        let store = Counter::new(0);
+        let outputs = Rc::new(RefCell::new(Vec::new()));
+        let _subscription = store.reader().subscribe({
+            let outputs = outputs.clone();
+            move |&state, &output| outputs.borrow_mut().push((state, output))
+        });
+
+        store.write(Add(2), &()).unwrap();
+        store.write(Add(3), &()).unwrap();
+
+        assert_eq!(*outputs.borrow(), [(2, 2), (5, 5)]);
+    }
+
+    #[test]
+    fn dropped_reader_subscription_is_no_longer_notified() {
+        let store = Counter::new(0);
+        let calls = Rc::new(std::cell::Cell::new(0));
+        let subscription = store.reader().subscribe({
+            let calls = calls.clone();
+            move |_, _| calls.set(calls.get() + 1)
+        });
+
+        store.write(Add(1), &()).unwrap();
+        drop(subscription);
+        store.write(Add(1), &()).unwrap();
+
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn copied_reader_and_its_original_both_work() {
+        let store = Counter::new(0);
+        let original = store.reader();
+        let copy = original;
+
+        store.write(Add(2), &()).unwrap();
+
+        assert_eq!(*original.read(), 2);
+        assert_eq!(*copy.read(), 2);
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "Cannot subscribe to the `u32` store from inside one of its own notifications"
+    )]
+    fn reader_subscribe_from_own_notification_panics() {
+        notify_into_self(|store| {
+            let _ = store.reader().subscribe(|_, _| {});
+        });
+    }
+
+    #[test]
+    fn read_guard_outlives_its_reader() {
+        let store = Counter::new(3);
+        let state = {
+            let reader = store.reader();
+            reader.read()
+        };
+
+        assert_eq!(*state, 3);
     }
 }
