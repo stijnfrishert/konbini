@@ -7,6 +7,8 @@
 //!
 //! You can think of this store like Redux. It manages state, and allows for writes to be
 //! dispatched using the [`Store::write()`] method. Subscriptions can be registered to listen for changes.
+//! Unlike Redux actions, writes are not one closed type: any type implementing [`Write`] for the
+//! store's state can be applied, as long as its output is the store's output type.
 //! If you only need immutable access, you can use [`Store::read()`] to get a reference to the state.
 //! To let other code read a store and subscribe to it without being able to write it, hand it a
 //! [`Reader`] from [`Store::reader()`].
@@ -31,24 +33,20 @@
 
 use std::{any::type_name, cell::RefCell, collections::BTreeMap, ops::Deref, rc::Rc};
 
-/// A store for some arbitrary state and the writes that can be applied to it
-pub struct Store<T, W>
-where
-    W: Write<T>,
-{
+/// A store for some arbitrary state, notifying its subscribers of each write's output
+///
+/// `T` is the state, and `O` the output every write to the store produces.
+pub struct Store<T, O> {
     /// The state that is being managed
     state: RefCell<T>,
 
     /// The subscriptions to the store
     ///
     /// These are the parties interested in hearing about write outputs
-    subscriptions: Rc<RefCell<SubscriptionMap<T, W::Output>>>,
+    subscriptions: Rc<RefCell<SubscriptionMap<T, O>>>,
 }
 
-impl<T, W> Store<T, W>
-where
-    W: Write<T>,
-{
+impl<T, O> Store<T, O> {
     /// Create a new store
     pub fn new(initial_state: T) -> Self {
         Self {
@@ -60,7 +58,7 @@ where
     /// Access the state immutably
     ///
     /// Panics if called from inside one of the store's own writes.
-    pub fn read(&self) -> impl Deref<Target = T> + use<'_, T, W> {
+    pub fn read(&self) -> impl Deref<Target = T> + use<'_, T, O> {
         self.state.try_borrow().unwrap_or_else(|_| {
             panic!(
                 "Cannot read the `{}` store from inside one of its own writes",
@@ -76,7 +74,10 @@ where
     ///
     /// Panics if the store is in use: from inside one of its own notifications or writes, or
     /// while a [`Store::read()`] of it is held.
-    pub fn write(&self, write: W, args: W::Args<'_>) -> Result<W::Output, W::Error> {
+    pub fn write<W>(&self, write: W, args: W::Args<'_>) -> Result<O, W::Error>
+    where
+        W: Write<T, Output = O>,
+    {
         // First, apply the write to the state
         let output = {
             let mut state = self.state.try_borrow_mut().unwrap_or_else(|_| {
@@ -110,10 +111,7 @@ where
     /// A listener that owns its own subscription is never dropped, and one holding a strong handle
     /// to its own store keeps the store alive until the subscription is dropped; capture a `Weak`
     /// instead.
-    pub fn subscribe(
-        &self,
-        listener: impl Fn(&T, &W::Output) + 'static,
-    ) -> StoreSubscription<T, W::Output> {
+    pub fn subscribe(&self, listener: impl Fn(&T, &O) + 'static) -> StoreSubscription<T, O> {
         let key = self
             .subscriptions
             .try_borrow_mut()
@@ -132,14 +130,13 @@ where
     }
 
     /// A handle that can read this store and subscribe to it, but not write it
-    pub fn reader(&self) -> Reader<'_, T, W> {
+    pub fn reader(&self) -> Reader<'_, T, O> {
         Reader { store: self }
     }
 }
 
-impl<T, W> Default for Store<T, W>
+impl<T, O> Default for Store<T, O>
 where
-    W: Write<T>,
     T: Default,
 {
     fn default() -> Self {
@@ -167,7 +164,7 @@ where
 /// # }
 /// use std::{cell::Cell, rc::Rc};
 ///
-/// let store = Store::<u32, Add>::new(0);
+/// let store = Store::<u32, u32>::new(0);
 ///
 /// // Hand the watcher a reader: it can read and subscribe, but writes stay with the store's owner.
 /// let reader = store.reader();
@@ -182,46 +179,34 @@ where
 /// assert_eq!(*reader.read(), 2);
 /// assert_eq!(heard.get(), 2);
 /// ```
-pub struct Reader<'a, T, W>
-where
-    W: Write<T>,
-{
-    store: &'a Store<T, W>,
+pub struct Reader<'a, T, O> {
+    store: &'a Store<T, O>,
 }
 
-impl<'a, T, W> Reader<'a, T, W>
-where
-    W: Write<T>,
-{
+impl<'a, T, O> Reader<'a, T, O> {
     /// Access the state immutably
     ///
     /// The guard borrows the store, not the reader, so it may outlive the reader. Panics like
     /// [`Store::read()`].
-    pub fn read(&self) -> impl Deref<Target = T> + use<'a, T, W> {
+    pub fn read(&self) -> impl Deref<Target = T> + use<'a, T, O> {
         self.store.read()
     }
 
     /// Register a new subscriber to the store
     ///
     /// Behaves and panics like [`Store::subscribe()`].
-    pub fn subscribe(
-        &self,
-        listener: impl Fn(&T, &W::Output) + 'static,
-    ) -> StoreSubscription<T, W::Output> {
+    pub fn subscribe(&self, listener: impl Fn(&T, &O) + 'static) -> StoreSubscription<T, O> {
         self.store.subscribe(listener)
     }
 }
 
-impl<T, W> Clone for Reader<'_, T, W>
-where
-    W: Write<T>,
-{
+impl<T, O> Clone for Reader<'_, T, O> {
     fn clone(&self) -> Self {
         *self
     }
 }
 
-impl<T, W> Copy for Reader<'_, T, W> where W: Write<T> {}
+impl<T, O> Copy for Reader<'_, T, O> {}
 
 /// A [`Reader`] can't write its store
 ///
@@ -237,7 +222,7 @@ impl<T, W> Copy for Reader<'_, T, W> where W: Write<T> {}
 /// #         Ok(*state)
 /// #     }
 /// # }
-/// let store = Store::<u32, Add>::new(0);
+/// let store = Store::<u32, u32>::new(0);
 /// let reader = store.reader();
 /// let _ = reader.write(Add(1), ());
 /// ```
@@ -325,7 +310,7 @@ impl<T, Output> Drop for StoreSubscription<T, Output> {
 mod tests {
     use super::*;
 
-    type Counter = Store<u32, Add>;
+    type Counter = Store<u32, u32>;
 
     struct Add(u32);
 
@@ -350,18 +335,16 @@ mod tests {
         let _ = store.write(Add(1), ());
     }
 
-    type Reentrant = Store<u32, Effect>;
-
     /// Increments the state, then runs its function with the store it is applied to, which is
     /// passed as the args
-    struct Effect(fn(&Reentrant));
+    struct Effect(fn(&Counter));
 
     impl Write<u32> for Effect {
-        type Args<'a> = &'a Reentrant;
+        type Args<'a> = &'a Counter;
         type Output = u32;
         type Error = ();
 
-        fn apply(self, state: &mut u32, store: &Reentrant) -> Result<u32, ()> {
+        fn apply(self, state: &mut u32, store: &Counter) -> Result<u32, ()> {
             *state += 1;
             (self.0)(store);
             Ok(*state)
@@ -373,19 +356,19 @@ mod tests {
 
     impl Write<u32> for LoggedAdd {
         type Args<'a> = &'a mut Vec<u32>;
-        type Output = ();
-        type Error = ();
+        type Output = u32;
+        type Error = std::convert::Infallible;
 
-        fn apply(self, state: &mut u32, log: &mut Vec<u32>) -> Result<(), ()> {
+        fn apply(self, state: &mut u32, log: &mut Vec<u32>) -> Result<u32, Self::Error> {
             *state += self.0;
             log.push(*state);
-            Ok(())
+            Ok(*state)
         }
     }
 
     #[test]
     fn write_args_borrow_for_one_write() {
-        let store = Store::<u32, LoggedAdd>::new(0);
+        let store = Counter::new(0);
         let mut log = Vec::new();
 
         store.write(LoggedAdd(2), &mut log).unwrap();
@@ -395,9 +378,26 @@ mod tests {
     }
 
     #[test]
+    fn writes_with_different_args_and_errors_share_a_store() {
+        let store = Counter::new(0);
+        let outputs = Rc::new(RefCell::new(Vec::new()));
+        let _subscription = store.subscribe({
+            let outputs = outputs.clone();
+            move |_, &output| outputs.borrow_mut().push(output)
+        });
+        let mut log = Vec::new();
+
+        assert_eq!(store.write(Add(2), ()), Ok(2));
+        assert_eq!(store.write(LoggedAdd(3), &mut log), Ok(5));
+
+        assert_eq!(log, [5]);
+        assert_eq!(*outputs.borrow(), [2, 5]);
+    }
+
+    #[test]
     #[should_panic(expected = "Cannot read the `u32` store from inside one of its own writes")]
     fn read_from_own_write_panics() {
-        let store = Reentrant::new(0);
+        let store = Counter::new(0);
         let _ = store.write(
             Effect(|store| {
                 let _ = store.read();
@@ -409,7 +409,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "Cannot write the `u32` store while it is in use")]
     fn write_from_own_write_panics() {
-        let store = Reentrant::new(0);
+        let store = Counter::new(0);
         let _ = store.write(
             Effect(|store| {
                 let _ = store.write(Effect(|_| {}), store);
@@ -420,7 +420,7 @@ mod tests {
 
     #[test]
     fn panicking_write_keeps_its_partial_change_and_store_stays_usable() {
-        let store = Reentrant::new(0);
+        let store = Counter::new(0);
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _ = store.write(Effect(|_| panic!("write failed")), &store);
         }));
