@@ -74,7 +74,7 @@ impl<T, O> Store<T, O> {
     ///
     /// Panics if the store is in use: from inside one of its own notifications or writes, or
     /// while a [`Store::read()`] of it is held.
-    pub fn write<W>(&self, write: W, args: W::Args<'_>) -> Result<O, W::Error>
+    pub fn write<W>(&self, write: W) -> Result<O, W::Error>
     where
         W: Write<T, Output = O>,
     {
@@ -87,7 +87,7 @@ impl<T, O> Store<T, O> {
                 )
             });
 
-            write.apply(&mut state, args)?
+            write.apply(&mut state)?
         };
 
         // Then, send out the outputs
@@ -154,10 +154,9 @@ where
 /// # use konbini::{Store, Write};
 /// # struct Add(u32);
 /// # impl Write<u32> for Add {
-/// #     type Args<'a> = ();
 /// #     type Output = u32;
 /// #     type Error = ();
-/// #     fn apply(self, state: &mut u32, _: ()) -> Result<u32, ()> {
+/// #     fn apply(self, state: &mut u32) -> Result<u32, ()> {
 /// #         *state += self.0;
 /// #         Ok(*state)
 /// #     }
@@ -174,7 +173,7 @@ where
 ///     move |_, &output| heard.set(output)
 /// });
 ///
-/// store.write(Add(2), ()).unwrap();
+/// store.write(Add(2)).unwrap();
 ///
 /// assert_eq!(*reader.read(), 2);
 /// assert_eq!(heard.get(), 2);
@@ -214,17 +213,16 @@ impl<T, O> Copy for Reader<'_, T, O> {}
 /// # use konbini::{Store, Write};
 /// # struct Add(u32);
 /// # impl Write<u32> for Add {
-/// #     type Args<'a> = ();
 /// #     type Output = u32;
 /// #     type Error = ();
-/// #     fn apply(self, state: &mut u32, _: ()) -> Result<u32, ()> {
+/// #     fn apply(self, state: &mut u32) -> Result<u32, ()> {
 /// #         *state += self.0;
 /// #         Ok(*state)
 /// #     }
 /// # }
 /// let store = Store::<u32, u32>::new(0);
 /// let reader = store.reader();
-/// let _ = reader.write(Add(1), ());
+/// let _ = reader.write(Add(1));
 /// ```
 #[cfg(doctest)]
 struct ReaderCannotWrite;
@@ -262,13 +260,10 @@ impl<T, Output> SubscriptionMap<T, Output> {
 ///
 /// The generic type `T` is the state the write changes. Outside this crate, `konbini::Write`
 /// keeps it apart from `std::io::Write`.
+///
+/// Anything a write needs besides the state goes in its own fields, which may borrow for the
+/// duration of one write, such as `&'a mut Log`.
 pub trait Write<T> {
-    /// Extra arguments that can be passed along when applying the write
-    ///
-    /// They are passed by value and may borrow for the duration of one write, such as
-    /// `&'a mut Log`.
-    type Args<'a>;
-
     /// The type of output that can result from applying the write
     type Output;
 
@@ -276,7 +271,7 @@ pub trait Write<T> {
     type Error;
 
     /// Apply the write to the state
-    fn apply(self, state: &mut T, args: Self::Args<'_>) -> Result<Self::Output, Self::Error>;
+    fn apply(self, state: &mut T) -> Result<Self::Output, Self::Error>;
 }
 
 /// An active subscription in the [`Store`]
@@ -315,11 +310,10 @@ mod tests {
     struct Add(u32);
 
     impl Write<u32> for Add {
-        type Args<'a> = ();
         type Output = u32;
         type Error = ();
 
-        fn apply(self, state: &mut u32, _: ()) -> Result<u32, ()> {
+        fn apply(self, state: &mut u32) -> Result<u32, ()> {
             *state = state.checked_add(self.0).ok_or(())?;
             Ok(*state)
         }
@@ -332,53 +326,51 @@ mod tests {
             let store = Rc::downgrade(&store);
             move |_, _| effect(&store.upgrade().unwrap())
         });
-        let _ = store.write(Add(1), ());
+        let _ = store.write(Add(1));
     }
 
-    /// Increments the state, then runs its function with the store it is applied to, which is
-    /// passed as the args
-    struct Effect(fn(&Counter));
+    /// Increments the state, then runs its function with the store it borrows, which is the store
+    /// it is applied to
+    struct Effect<'a>(&'a Counter, fn(&Counter));
 
-    impl Write<u32> for Effect {
-        type Args<'a> = &'a Counter;
+    impl Write<u32> for Effect<'_> {
         type Output = u32;
         type Error = ();
 
-        fn apply(self, state: &mut u32, store: &Counter) -> Result<u32, ()> {
+        fn apply(self, state: &mut u32) -> Result<u32, ()> {
             *state += 1;
-            (self.0)(store);
+            (self.1)(self.0);
             Ok(*state)
         }
     }
 
-    /// Adds to the state and records the new value in the log it borrows as its args
-    struct LoggedAdd(u32);
+    /// Adds to the state and records the new value in the log it borrows
+    struct LoggedAdd<'a>(u32, &'a mut Vec<u32>);
 
-    impl Write<u32> for LoggedAdd {
-        type Args<'a> = &'a mut Vec<u32>;
+    impl Write<u32> for LoggedAdd<'_> {
         type Output = u32;
         type Error = std::convert::Infallible;
 
-        fn apply(self, state: &mut u32, log: &mut Vec<u32>) -> Result<u32, Self::Error> {
+        fn apply(self, state: &mut u32) -> Result<u32, Self::Error> {
             *state += self.0;
-            log.push(*state);
+            self.1.push(*state);
             Ok(*state)
         }
     }
 
     #[test]
-    fn write_args_borrow_for_one_write() {
+    fn write_can_borrow_for_one_write() {
         let store = Counter::new(0);
         let mut log = Vec::new();
 
-        store.write(LoggedAdd(2), &mut log).unwrap();
-        store.write(LoggedAdd(3), &mut log).unwrap();
+        store.write(LoggedAdd(2, &mut log)).unwrap();
+        store.write(LoggedAdd(3, &mut log)).unwrap();
 
         assert_eq!(log, [2, 5]);
     }
 
     #[test]
-    fn writes_with_different_args_and_errors_share_a_store() {
+    fn writes_with_different_borrows_and_errors_share_a_store() {
         let store = Counter::new(0);
         let outputs = Rc::new(RefCell::new(Vec::new()));
         let _subscription = store.subscribe({
@@ -387,8 +379,8 @@ mod tests {
         });
         let mut log = Vec::new();
 
-        assert_eq!(store.write(Add(2), ()), Ok(2));
-        assert_eq!(store.write(LoggedAdd(3), &mut log), Ok(5));
+        assert_eq!(store.write(Add(2)), Ok(2));
+        assert_eq!(store.write(LoggedAdd(3, &mut log)), Ok(5));
 
         assert_eq!(log, [5]);
         assert_eq!(*outputs.borrow(), [2, 5]);
@@ -398,36 +390,30 @@ mod tests {
     #[should_panic(expected = "Cannot read the `u32` store from inside one of its own writes")]
     fn read_from_own_write_panics() {
         let store = Counter::new(0);
-        let _ = store.write(
-            Effect(|store| {
-                let _ = store.read();
-            }),
-            &store,
-        );
+        let _ = store.write(Effect(&store, |store| {
+            let _ = store.read();
+        }));
     }
 
     #[test]
     #[should_panic(expected = "Cannot write the `u32` store while it is in use")]
     fn write_from_own_write_panics() {
         let store = Counter::new(0);
-        let _ = store.write(
-            Effect(|store| {
-                let _ = store.write(Effect(|_| {}), store);
-            }),
-            &store,
-        );
+        let _ = store.write(Effect(&store, |store| {
+            let _ = store.write(Effect(store, |_| {}));
+        }));
     }
 
     #[test]
     fn panicking_write_keeps_its_partial_change_and_store_stays_usable() {
         let store = Counter::new(0);
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _ = store.write(Effect(|_| panic!("write failed")), &store);
+            let _ = store.write(Effect(&store, |_| panic!("write failed")));
         }));
         assert!(result.is_err());
         assert_eq!(*store.read(), 1);
 
-        assert_eq!(store.write(Effect(|_| {}), &store), Ok(2));
+        assert_eq!(store.write(Effect(&store, |_| {})), Ok(2));
     }
 
     #[test]
@@ -439,7 +425,7 @@ mod tests {
             move |_, _| calls.set(calls.get() + 1)
         });
 
-        assert_eq!(store.write(Add(1), ()), Err(()));
+        assert_eq!(store.write(Add(1)), Err(()));
 
         assert_eq!(calls.get(), 0);
         assert_eq!(*store.read(), u32::MAX);
@@ -449,7 +435,7 @@ mod tests {
     #[should_panic(expected = "Cannot write the `u32` store while it is in use")]
     fn write_from_own_notification_panics() {
         notify_into_self(|store| {
-            let _ = store.write(Add(1), ());
+            let _ = store.write(Add(1));
         });
     }
 
@@ -458,7 +444,7 @@ mod tests {
     fn write_while_reading_panics() {
         let store = Counter::new(0);
         let _state = store.read();
-        let _ = store.write(Add(1), ());
+        let _ = store.write(Add(1));
     }
 
     #[test]
@@ -490,7 +476,7 @@ mod tests {
         let store = Counter::new(0);
         let doomed = RefCell::new(Some(store.subscribe(|_, _| {})));
         let _dropper = store.subscribe(move |_, _| drop(doomed.borrow_mut().take()));
-        let _ = store.write(Add(1), ());
+        let _ = store.write(Add(1));
     }
 
     #[test]
@@ -500,12 +486,12 @@ mod tests {
         let _subscription = upstream.subscribe({
             let downstream = downstream.clone();
             move |_, &value| {
-                downstream.write(Add(value), ()).unwrap();
+                downstream.write(Add(value)).unwrap();
             }
         });
 
-        upstream.write(Add(2), ()).unwrap();
-        upstream.write(Add(3), ()).unwrap();
+        upstream.write(Add(2)).unwrap();
+        upstream.write(Add(3)).unwrap();
 
         assert_eq!(*downstream.read(), 7);
     }
@@ -521,7 +507,7 @@ mod tests {
             })
             .collect();
 
-        store.write(Add(1), ()).unwrap();
+        store.write(Add(1)).unwrap();
 
         assert_eq!(*order.borrow(), (0..16).collect::<Vec<_>>());
     }
@@ -535,9 +521,9 @@ mod tests {
             move |_, _| calls.set(calls.get() + 1)
         });
 
-        store.write(Add(1), ()).unwrap();
+        store.write(Add(1)).unwrap();
         drop(subscription);
-        store.write(Add(1), ()).unwrap();
+        store.write(Add(1)).unwrap();
 
         assert_eq!(calls.get(), 1);
     }
@@ -569,13 +555,13 @@ mod tests {
         });
 
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _ = store.write(Add(1), ());
+            let _ = store.write(Add(1));
         }));
         assert!(result.is_err());
         assert_eq!(later_calls.get(), 0);
         assert_eq!(*store.read(), 1);
 
-        assert_eq!(store.write(Add(1), ()), Ok(2));
+        assert_eq!(store.write(Add(1)), Ok(2));
         assert_eq!(later_calls.get(), 1);
     }
 
@@ -584,7 +570,7 @@ mod tests {
         let store = Counter::new(0);
         let reader = store.reader();
 
-        store.write(Add(2), ()).unwrap();
+        store.write(Add(2)).unwrap();
 
         assert_eq!(*reader.read(), 2);
     }
@@ -598,8 +584,8 @@ mod tests {
             move |&state, &output| outputs.borrow_mut().push((state, output))
         });
 
-        store.write(Add(2), ()).unwrap();
-        store.write(Add(3), ()).unwrap();
+        store.write(Add(2)).unwrap();
+        store.write(Add(3)).unwrap();
 
         assert_eq!(*outputs.borrow(), [(2, 2), (5, 5)]);
     }
@@ -613,9 +599,9 @@ mod tests {
             move |_, _| calls.set(calls.get() + 1)
         });
 
-        store.write(Add(1), ()).unwrap();
+        store.write(Add(1)).unwrap();
         drop(subscription);
-        store.write(Add(1), ()).unwrap();
+        store.write(Add(1)).unwrap();
 
         assert_eq!(calls.get(), 1);
     }
@@ -626,7 +612,7 @@ mod tests {
         let original = store.reader();
         let copy = original;
 
-        store.write(Add(2), ()).unwrap();
+        store.write(Add(2)).unwrap();
 
         assert_eq!(*original.read(), 2);
         assert_eq!(*copy.read(), 2);
