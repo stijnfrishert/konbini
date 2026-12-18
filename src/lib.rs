@@ -24,14 +24,89 @@
 //! notified in write order.
 //!
 //! Subscribers are called synchronously, while the store's state is borrowed for reading. A
-//! subscriber may read the store that is notifying it, but not write, subscribe to or unsubscribe
-//! from it; doing so panics. To write it in response, queue the write and apply it once the
-//! notification has finished.
+//! subscriber may read any store, including the one notifying it, but not write, subscribe to or
+//! unsubscribe from the store notifying it; doing so panics.
 //!
-//! Likewise, a write may not read or write the store it is applied to, and writing a store while
-//! holding a [`Store::read()`] of it panics.
+//! A write may have side effects, but it may not write a store: that runs the written store's
+//! subscribers while the store being applied to is half-changed and can't be read. So while any
+//! store is applying a write, writing any store on the same thread panics, even one unrelated to
+//! it. A write may read other stores, but not the store it is applied to, and writing a store while
+//! holding a [`Store::read()`] of it panics. This includes code run by `Drop`: a write from a
+//! `Drop` that runs while a panic unwinds out of a write aborts the process.
+//!
+//! A subscriber may write other stores. That write, and its own notifications, then run nested
+//! inside the notification that caused it, so a party subscribed to both stores can hear about the
+//! effect before its cause, depending on subscription order. To rule that out, call
+//! [`forbid_nested_writes()`]; writing any store while a store on the same thread is notifying its
+//! subscribers then panics too. Queue reactions in your application's event loop instead, and
+//! drain them once the outermost write has returned. The trade is that state kept in step from a
+//! subscriber is stale until the queue is drained, including while the cause's later subscribers
+//! run: stale but predictable, rather than depending on call order. Queued reactions, like
+//! subscribers, should capture the stores they write weakly.
 
-use std::{any::type_name, cell::RefCell, collections::BTreeMap, ops::Deref, rc::Rc};
+use std::{
+    any::type_name,
+    cell::{Cell, RefCell},
+    collections::BTreeMap,
+    ops::Deref,
+    rc::Rc,
+    thread::LocalKey,
+};
+
+thread_local! {
+    /// The type name of the store applying a write on this thread
+    static APPLYING: Cell<Option<&'static str>> = const { Cell::new(None) };
+
+    /// The type name of the innermost store notifying its subscribers on this thread
+    static NOTIFYING: Cell<Option<&'static str>> = const { Cell::new(None) };
+
+    /// Whether writes from subscribers are forbidden on this thread
+    static NESTED_WRITES_FORBIDDEN: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Forbid writing any store while a store on this thread is notifying its subscribers
+///
+/// The switch is thread-wide and one-way: it covers every store on the calling thread, including
+/// ones other crates create, until the thread ends. Call it at the start of the thread that owns
+/// your stores. The crate docs describe what it guarantees and what it costs.
+pub fn forbid_nested_writes() {
+    NESTED_WRITES_FORBIDDEN.set(true);
+}
+
+/// Panics if writing the `store` store now would break a nesting rule
+fn check_not_nested(store: &'static str) {
+    if let Some(outer) = APPLYING.get() {
+        panic!(
+            "Cannot write the `{store}` store while the `{outer}` store is applying a write; queue the write and apply it once that write has returned"
+        );
+    }
+    if NESTED_WRITES_FORBIDDEN.get()
+        && let Some(outer) = NOTIFYING.get()
+    {
+        panic!(
+            "Cannot write the `{store}` store while the `{outer}` store is notifying its subscribers, as nested writes are forbidden on this thread; queue the write and apply it once the outermost write has returned"
+        );
+    }
+}
+
+/// Names a store in a thread-local slot until dropped, unwinding included
+struct Scope {
+    slot: &'static LocalKey<Cell<Option<&'static str>>>,
+    previous: Option<&'static str>,
+}
+
+impl Scope {
+    fn enter(slot: &'static LocalKey<Cell<Option<&'static str>>>, store: &'static str) -> Self {
+        let previous = slot.replace(Some(store));
+        Self { slot, previous }
+    }
+}
+
+impl Drop for Scope {
+    fn drop(&mut self) {
+        self.slot.set(self.previous);
+    }
+}
 
 /// A store for some arbitrary state, notifying its subscribers of each write's output
 ///
@@ -72,25 +147,30 @@ impl<T, O> Store<T, O> {
     /// A write that returns an error notifies no one. If the write panics, its partial changes
     /// remain; if a subscriber panics, the change remains and later subscribers are not notified.
     ///
-    /// Panics if the store is in use: from inside one of its own notifications or writes, or
-    /// while a [`Store::read()`] of it is held.
+    /// Panics from inside any store's write, this one's included, from inside this store's own
+    /// notifications, or while a [`Store::read()`] of it is held. With [`forbid_nested_writes()`],
+    /// also panics from inside any store's notifications.
     pub fn write<W>(&self, write: W) -> Result<O, W::Error>
     where
         W: Write<T, Output = O>,
     {
+        let store = type_name::<T>();
+        check_not_nested(store);
+
         // First, apply the write to the state
         let output = {
             let mut state = self.state.try_borrow_mut().unwrap_or_else(|_| {
                 panic!(
-                    "Cannot write the `{}` store while it is in use: from inside one of its own notifications or writes, or while a `read()` of it is held",
-                    type_name::<T>()
+                    "Cannot write the `{store}` store from inside one of its own notifications, or while a `read()` of it is held"
                 )
             });
 
+            let _applying = Scope::enter(&APPLYING, store);
             write.apply(&mut state)?
         };
 
         // Then, send out the outputs
+        let _notifying = Scope::enter(&NOTIFYING, store);
         let state = self.state.borrow();
         let subscriptions = self.subscriptions.borrow();
         for callback in subscriptions.map.values() {
@@ -329,11 +409,24 @@ mod tests {
         let _ = store.write(Add(1));
     }
 
-    /// Increments the state, then runs its function with the store it borrows, which is the store
-    /// it is applied to
-    struct Effect<'a>(&'a Counter, fn(&Counter));
+    type Log = Store<Vec<u32>, ()>;
 
-    impl Write<u32> for Effect<'_> {
+    struct Record(u32);
+
+    impl Write<Vec<u32>> for Record {
+        type Output = ();
+        type Error = std::convert::Infallible;
+
+        fn apply(self, state: &mut Vec<u32>) -> Result<(), Self::Error> {
+            state.push(self.0);
+            Ok(())
+        }
+    }
+
+    /// Increments the state, then runs its function with the store it borrows
+    struct Effect<'a, S>(&'a S, fn(&S));
+
+    impl<S> Write<u32> for Effect<'_, S> {
         type Output = u32;
         type Error = ();
 
@@ -396,7 +489,9 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "Cannot write the `u32` store while it is in use")]
+    #[should_panic(
+        expected = "Cannot write the `u32` store while the `u32` store is applying a write"
+    )]
     fn write_from_own_write_panics() {
         let store = Counter::new(0);
         let _ = store.write(Effect(&store, |store| {
@@ -432,7 +527,9 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "Cannot write the `u32` store while it is in use")]
+    #[should_panic(
+        expected = "Cannot write the `u32` store from inside one of its own notifications"
+    )]
     fn write_from_own_notification_panics() {
         notify_into_self(|store| {
             let _ = store.write(Add(1));
@@ -440,7 +537,9 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "Cannot write the `u32` store while it is in use")]
+    #[should_panic(
+        expected = "Cannot write the `u32` store from inside one of its own notifications, or while a `read()` of it is held"
+    )]
     fn write_while_reading_panics() {
         let store = Counter::new(0);
         let _state = store.read();
@@ -479,21 +578,154 @@ mod tests {
         let _ = store.write(Add(1));
     }
 
+    /// Subscribes to `upstream` to record each of its outputs in `downstream`
+    fn record_into(upstream: &Counter, downstream: &Rc<Log>) -> StoreSubscription<u32, u32> {
+        upstream.subscribe({
+            let downstream = Rc::downgrade(downstream);
+            move |_, &value| {
+                downstream.upgrade().unwrap().write(Record(value)).unwrap();
+            }
+        })
+    }
+
+    /// Runs `test` on a new thread that forbids nested writes, returning its panic message if any
+    fn with_nested_writes_forbidden(test: impl FnOnce() + Send + 'static) -> Option<String> {
+        std::thread::spawn(move || {
+            forbid_nested_writes();
+            test();
+        })
+        .join()
+        .err()
+        .map(|payload| match payload.downcast::<String>() {
+            Ok(message) => *message,
+            Err(payload) => payload.downcast::<&str>().unwrap().to_string(),
+        })
+    }
+
     #[test]
     fn writing_another_store_from_a_notification_is_allowed() {
-        let downstream = Rc::new(Counter::new(0));
+        let downstream = Rc::new(Log::default());
         let upstream = Counter::new(0);
-        let _subscription = upstream.subscribe({
-            let downstream = downstream.clone();
-            move |_, &value| {
-                downstream.write(Add(value)).unwrap();
-            }
-        });
+        let _subscription = record_into(&upstream, &downstream);
 
         upstream.write(Add(2)).unwrap();
         upstream.write(Add(3)).unwrap();
 
-        assert_eq!(*downstream.read(), 7);
+        assert_eq!(*downstream.read(), [2, 5]);
+    }
+
+    #[test]
+    fn writing_another_store_from_a_notification_panics_when_nested_writes_are_forbidden() {
+        let message = with_nested_writes_forbidden(|| {
+            let downstream = Rc::new(Log::default());
+            let upstream = Counter::new(0);
+            let _subscription = record_into(&upstream, &downstream);
+            let _ = upstream.write(Add(1));
+        });
+
+        let message = message.expect("the nested write should panic");
+        assert!(
+            message.contains("Vec<u32>` store while the `u32` store is notifying its subscribers"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn forbidding_nested_writes_leaves_other_threads_alone() {
+        assert_eq!(with_nested_writes_forbidden(|| {}), None);
+
+        let downstream = Rc::new(Log::default());
+        let upstream = Counter::new(0);
+        let _subscription = record_into(&upstream, &downstream);
+        upstream.write(Add(1)).unwrap();
+
+        assert_eq!(*downstream.read(), [1]);
+    }
+
+    #[test]
+    fn reading_another_store_is_allowed_when_nested_writes_are_forbidden() {
+        let message = with_nested_writes_forbidden(|| {
+            let log = Rc::new(Log::new(vec![7]));
+            let store = Counter::new(0);
+            let seen = Rc::new(RefCell::new(Vec::<u32>::new()));
+            let _subscription = store.subscribe({
+                let log = log.clone();
+                let seen = seen.clone();
+                move |_, _| seen.borrow_mut().extend_from_slice(&log.read())
+            });
+
+            store
+                .write(Effect(&*log, |log| assert_eq!(*log.read(), [7])))
+                .unwrap();
+
+            assert_eq!(*seen.borrow(), [7]);
+        });
+
+        assert_eq!(message, None);
+    }
+
+    #[test]
+    fn writes_work_again_after_a_forbidden_nested_write_panic_is_caught() {
+        let message = with_nested_writes_forbidden(|| {
+            let downstream = Rc::new(Log::default());
+            let upstream = Counter::new(0);
+            let subscription = record_into(&upstream, &downstream);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = upstream.write(Add(1));
+            }));
+            assert!(result.is_err());
+            drop(subscription);
+
+            downstream.write(Record(2)).unwrap();
+            assert_eq!(upstream.write(Add(1)), Ok(2));
+            assert_eq!(*downstream.read(), [2]);
+        });
+
+        assert_eq!(message, None);
+    }
+
+    #[test]
+    #[should_panic(expected = "Vec<u32>` store while the `u32` store is applying a write")]
+    fn writing_another_store_from_a_write_panics() {
+        let log = Log::default();
+        let store = Counter::new(0);
+        let _ = store.write(Effect(&log, |log| {
+            let _ = log.write(Record(1));
+        }));
+    }
+
+    #[test]
+    fn reading_another_store_from_a_write_or_notification_is_allowed() {
+        let log = Rc::new(Log::new(vec![7]));
+        let store = Counter::new(0);
+        let seen = Rc::new(RefCell::new(Vec::<u32>::new()));
+        let _subscription = store.subscribe({
+            let log = log.clone();
+            let seen = seen.clone();
+            move |_, _| seen.borrow_mut().extend_from_slice(&log.read())
+        });
+
+        store
+            .write(Effect(&*log, |log| assert_eq!(*log.read(), [7])))
+            .unwrap();
+
+        assert_eq!(*seen.borrow(), [7]);
+    }
+
+    #[test]
+    fn writes_work_again_after_a_nested_write_panic_is_caught() {
+        let log = Log::default();
+        let store = Counter::new(0);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = store.write(Effect(&log, |log| {
+                let _ = log.write(Record(1));
+            }));
+        }));
+        assert!(result.is_err());
+
+        log.write(Record(2)).unwrap();
+        assert_eq!(store.write(Add(1)), Ok(2));
+        assert_eq!(*log.read(), [2]);
     }
 
     #[test]
